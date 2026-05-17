@@ -1,0 +1,764 @@
+import { useState, useRef, useEffect } from "react";
+
+const days = ["Monday", "Tuesday", "Wednesday", "Thursday"];
+const KID_AVATARS = ["🧒","👦","👧","🧑","👶","🐣"];
+const KID_COLORS  = ["#FF6B6B","#C084FC","#34D399","#60A5FA","#FBBF24","#F87171"];
+const CARD_COLORS = ["#FF6B35","#C0392B","#27AE60","#2980B9","#8E44AD","#D35400","#16A085","#E74C3C","#F39C12","#1ABC9C"];
+
+const PROTEINS = [
+  { name: "Chicken",     emoji: "🍗" },
+  { name: "Beef",        emoji: "🥩" },
+  { name: "Pork",        emoji: "🐷" },
+  { name: "Salmon",      emoji: "🐟" },
+  { name: "Shrimp",      emoji: "🦐" },
+  { name: "Turkey",      emoji: "🦃" },
+  { name: "Sausage",     emoji: "🌭" },
+  { name: "Eggs",        emoji: "🥚" },
+  { name: "Tofu",        emoji: "🫘" },
+  { name: "Tuna",        emoji: "🐠" },
+  { name: "Lamb",        emoji: "🐑" },
+  { name: "Surprise me", emoji: "🎲" },
+];
+
+const COMMON_DISLIKES = [
+  { label: "Spicy food",     emoji: "🌶️" }, { label: "Onions",        emoji: "🧅" },
+  { label: "Mushrooms",      emoji: "🍄" }, { label: "Tomatoes",      emoji: "🍅" },
+  { label: "Broccoli",       emoji: "🥦" }, { label: "Fish",          emoji: "🐟" },
+  { label: "Eggs",           emoji: "🥚" }, { label: "Beans",         emoji: "🫘" },
+  { label: "Peppers",        emoji: "🫑" }, { label: "Garlic",        emoji: "🧄" },
+  { label: "Spinach",        emoji: "🥬" }, { label: "Avocado",       emoji: "🥑" },
+  { label: "Shrimp",         emoji: "🦐" }, { label: "Cheese",        emoji: "🧀" },
+  { label: "Mixed textures", emoji: "😬" }, { label: "Sauces/gravy",  emoji: "🫙" },
+];
+
+// ── Calls our Vercel serverless function (keeps API key off the client) ──
+async function callClaude(prompt, maxTokens) {
+  var res = await fetch("/api/claude", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: prompt, maxTokens: maxTokens || 2000 }),
+  });
+  if (!res.ok) throw new Error("API error " + res.status);
+  var data = await res.json();
+  return data.text;
+}
+
+function buildPrompt(proteins, savedRecipes, kids) {
+  var proteinList = proteins.includes("Surprise me") ? "any protein (mix it up)" : proteins.join(", ");
+  var faveSection = "";
+  if (savedRecipes.length > 0) {
+    var faveList = savedRecipes.map(function(r, i) {
+      var extra = [];
+      if (r.sides) extra.push("sides: " + r.sides);
+      if (r.notes) extra.push(r.notes);
+      return (i + 1) + ". " + r.name + (extra.length > 0 ? " (" + extra.join(", ") + ")" : "");
+    }).join("\n");
+    faveSection = "\n\nFamily favourites — include ALL of these, labelled isFamilyFave:true:\n" + faveList + "\nFill remaining slots with new ideas.";
+  }
+  var pickySection = "";
+  if (kids.length > 0) {
+    var allergyLines = [];
+    var dislikeLines = [];
+    kids.forEach(function(k) {
+      if (k.allergies && k.allergies.trim()) {
+        allergyLines.push("- " + k.name + " is ALLERGIC TO " + k.allergies + " — never include, no exceptions");
+      }
+      var custom = k.custom ? k.custom.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
+      var all = k.dislikes.concat(custom);
+      if (all.length > 0) {
+        dislikeLines.push("- " + k.name + " won't eat: " + all.join(", ") + " (adapt if needed)");
+      }
+    });
+    if (allergyLines.length > 0) pickySection += "\n\nALLERGIES — absolute hard stops:\n" + allergyLines.join("\n");
+    if (dislikeLines.length > 0) pickySection += "\n\nDislikes — avoid or suggest easy swaps:\n" + dislikeLines.join("\n");
+  }
+  var totalNeeded = Math.max(10, savedRecipes.length + 5);
+  return "You are a family meal planning expert. A family with young kids needs weeknight dinners.\n" +
+    "Proteins available: " + proteinList + "." + faveSection + pickySection + "\n\n" +
+    "Generate exactly " + totalNeeded + " unique weeknight dinner ideas.\n" +
+    "Return ONLY a valid JSON array — no markdown, no backticks, no preamble.\n\n" +
+    "Each object: id (number), name (string), emoji (one emoji), protein (string), " +
+    "time (number 15-45), difficulty ('Easy'|'Medium'|'Hard'), servings (4 or 6), " +
+    "tags (2-3 from: kid-friendly,one-pan,quick,healthy,comfort,make-ahead,fun,crowd-pleaser,set-and-forget,family-fave,customizable), " +
+    "desc (1-2 sentences, honest dad-to-dad tone), " +
+    "color (vivid hex color that suits the dish, vary widely across meals), " +
+    "isFamilyFave (boolean).";
+}
+
+async function fetchMeals(proteins, savedRecipes, kids) {
+  var text = await callClaude(buildPrompt(proteins, savedRecipes, kids), 2000);
+  var clean = text.replace(/```json/g, "").replace(/```/g, "").trim();
+  return JSON.parse(clean);
+}
+
+async function fetchRecipeDetail(meal) {
+  var prompt = "Give me a complete recipe for: " + meal.name + ". Serves " + meal.servings + " people. Cook time ~" + meal.time + " minutes." +
+    " Return ONLY a valid JSON object — no markdown, no backticks, no preamble." +
+    " Fields: ingredients (array of strings, each like '2 lbs chicken thighs' or '1 tbsp olive oil')," +
+    " steps (array of strings, each a clear short cooking step)," +
+    " shopNote (one sentence on what to look for at the store).";
+  var text = await callClaude(prompt, 1000);
+  var clean = text.replace(/```json/g, "").replace(/```/g, "").trim();
+  return JSON.parse(clean);
+}
+
+// ── Shared input styles ──
+var lightInput = {
+  width: "100%", padding: "11px 13px", borderRadius: 10,
+  background: "#F5F5F5", border: "1.5px solid #E0E0E0",
+  color: "#111", fontSize: 14, outline: "none",
+  boxSizing: "border-box", fontFamily: "system-ui, sans-serif",
+};
+var lightLabel = {
+  color: "#888", fontSize: 10, letterSpacing: 2,
+  textTransform: "uppercase", display: "block", marginBottom: 6, fontWeight: "700",
+};
+
+// ── localStorage helpers (replaces window.storage from the artifact) ──
+function lsGet(key) {
+  try { var v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch(e) { return null; }
+}
+function lsSet(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch(e) {}
+}
+
+// ── Kid Modal ──
+function KidModal({ onSave, onClose, editing }) {
+  var [name, setName]           = useState(editing ? editing.name : "");
+  var [dislikes, setDislikes]   = useState(editing ? editing.dislikes : []);
+  var [custom, setCustom]       = useState(editing ? editing.custom : "");
+  var [allergies, setAllergies] = useState(editing ? (editing.allergies || "") : "");
+  var [avatar, setAvatar]       = useState(editing ? editing.avatar : KID_AVATARS[0]);
+  var valid = name.trim().length > 0;
+
+  function toggle(label) {
+    setDislikes(function(prev) {
+      return prev.includes(label) ? prev.filter(function(d) { return d !== label; }) : prev.concat(label);
+    });
+  }
+  function handleSave() {
+    if (!valid) return;
+    onSave({ id: editing ? editing.id : Date.now(), name: name.trim(), avatar: avatar, dislikes: dislikes, custom: custom.trim(), allergies: allergies.trim() });
+  }
+
+  return (
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", zIndex: 300, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "20px 16px", overflowY: "auto", backdropFilter: "blur(6px)" }}>
+      <div onClick={function(e) { e.stopPropagation(); }} style={{ background: "#fff", borderRadius: 24, padding: 24, width: "100%", maxWidth: 380, marginTop: 20, boxShadow: "0 32px 80px rgba(0,0,0,0.4)" }}>
+        <h3 style={{ color: "#111", fontSize: 20, margin: "0 0 2px", fontWeight: "700" }}>{editing ? "Edit kid" : "Add a kid"}</h3>
+        <p style={{ color: "#888", fontSize: 13, margin: "0 0 20px" }}>Flag dislikes and allergies — AI works around both.</p>
+
+        <div style={{ marginBottom: 18, borderRadius: 12, background: "#FFF0F0", border: "1.5px solid #FFBBBB", padding: "14px" }}>
+          <label style={{ color: "#CC2200", fontSize: 10, letterSpacing: 2, textTransform: "uppercase", display: "block", marginBottom: 6, fontWeight: "700" }}>⚠ Allergies</label>
+          <input value={allergies} onChange={function(e) { setAllergies(e.target.value); }} placeholder="e.g. peanuts, dairy, gluten…" style={{ width: "100%", padding: "11px 13px", borderRadius: 9, background: "#fff", border: "1.5px solid #FFBBBB", color: "#111", fontSize: 14, outline: "none", boxSizing: "border-box", fontFamily: "system-ui, sans-serif" }} />
+          <p style={{ color: "#CC2200", fontSize: 11, margin: "7px 0 0", lineHeight: 1.5 }}>Hard stops — AI will never suggest meals with these.</p>
+        </div>
+
+        <div style={{ marginBottom: 16 }}>
+          <label style={lightLabel}>Avatar</label>
+          <div style={{ display: "flex", gap: 8 }}>
+            {KID_AVATARS.map(function(a) {
+              var sel = avatar === a;
+              return <button key={a} onClick={function() { setAvatar(a); }} style={{ width: 44, height: 44, borderRadius: 12, border: "2px solid " + (sel ? "#FF6B35" : "#E0E0E0"), background: sel ? "#FFF0E8" : "#F5F5F5", fontSize: 22, cursor: "pointer" }}>{a}</button>;
+            })}
+          </div>
+        </div>
+
+        <div style={{ marginBottom: 16 }}>
+          <label style={lightLabel}>Name *</label>
+          <input value={name} onChange={function(e) { setName(e.target.value); }} placeholder="e.g. Emma, Jake…" style={lightInput} />
+        </div>
+
+        <div style={{ marginBottom: 16 }}>
+          <label style={lightLabel}>Won't eat — tap to mark</label>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+            {COMMON_DISLIKES.map(function(d) {
+              var on = dislikes.includes(d.label);
+              return (
+                <button key={d.label} onClick={function() { toggle(d.label); }} style={{ padding: "6px 11px", borderRadius: 20, cursor: "pointer", background: on ? "#FFF0E8" : "#F5F5F5", border: "1.5px solid " + (on ? "#FF6B35" : "#E0E0E0"), color: on ? "#FF6B35" : "#666", fontSize: 12, display: "flex", alignItems: "center", gap: 4 }}>
+                  <span>{d.emoji}</span>{d.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div style={{ marginBottom: 22 }}>
+          <label style={lightLabel}>Anything else?</label>
+          <input value={custom} onChange={function(e) { setCustom(e.target.value); }} placeholder="e.g. anything green, slimy textures…" style={lightInput} />
+        </div>
+
+        <div style={{ display: "flex", gap: 10 }}>
+          <button onClick={onClose} style={{ flex: 1, padding: "12px", borderRadius: 12, border: "1.5px solid #E0E0E0", background: "transparent", color: "#888", fontSize: 13, cursor: "pointer" }}>Cancel</button>
+          <button onClick={handleSave} disabled={!valid} style={{ flex: 2, padding: "12px", borderRadius: 12, border: "none", background: valid ? "#111" : "#E0E0E0", color: valid ? "#fff" : "#aaa", fontSize: 13, fontWeight: "700", cursor: valid ? "pointer" : "not-allowed" }}>
+            {editing ? "Save changes" : "Add kid"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Recipe Modal ──
+function RecipeModal({ onSave, onClose, editing }) {
+  var [name, setName]         = useState(editing ? editing.name    : "");
+  var [protein, setProtein]   = useState(editing ? editing.protein : "");
+  var [sides, setSides]       = useState(editing ? (editing.sides || "") : "");
+  var [servings, setServings] = useState(editing ? (editing.servings || 4) : 4);
+  var [time, setTime]         = useState(editing ? editing.time    : "");
+  var [notes, setNotes]       = useState(editing ? editing.notes   : "");
+  var valid = name.trim().length > 0;
+
+  function handleSave() {
+    if (!valid) return;
+    onSave({ id: editing ? editing.id : Date.now(), name: name.trim(), protein: protein.trim() || "Variable", sides: sides.trim(), servings: servings, time: parseInt(time) || 30, notes: notes.trim() });
+  }
+
+  return (
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, backdropFilter: "blur(6px)" }}>
+      <div onClick={function(e) { e.stopPropagation(); }} style={{ background: "#fff", borderRadius: 24, padding: 24, width: "100%", maxWidth: 380, boxShadow: "0 32px 80px rgba(0,0,0,0.4)", maxHeight: "90vh", overflowY: "auto" }}>
+        <h3 style={{ color: "#111", fontSize: 20, margin: "0 0 2px", fontWeight: "700" }}>{editing ? "Edit recipe" : "Add a recipe"}</h3>
+        <p style={{ color: "#888", fontSize: 13, margin: "0 0 20px" }}>Saved meals always appear in your swipe deck.</p>
+
+        <div style={{ marginBottom: 14 }}>
+          <label style={lightLabel}>Meal name *</label>
+          <input value={name} onChange={function(e) { setName(e.target.value); }} placeholder="e.g. Sheet Pan Chicken Fajitas" style={lightInput} />
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={lightLabel}>Main protein</label>
+          <input value={protein} onChange={function(e) { setProtein(e.target.value); }} placeholder="e.g. Chicken, Beef…" style={lightInput} />
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={lightLabel}>Sides</label>
+          <input value={sides} onChange={function(e) { setSides(e.target.value); }} placeholder="e.g. rice, roasted broccoli, garlic bread…" style={lightInput} />
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={lightLabel}>Serves</label>
+          <select value={servings} onChange={function(e) { setServings(parseInt(e.target.value)); }} style={{ width: "100%", padding: "11px 13px", borderRadius: 10, background: "#F5F5F5", border: "1.5px solid #E0E0E0", color: "#111", fontSize: 14, outline: "none", fontFamily: "system-ui, sans-serif", cursor: "pointer" }}>
+            <option value={2}>2 people</option>
+            <option value={3}>3 people</option>
+            <option value={4}>4 people</option>
+            <option value={5}>5 people</option>
+            <option value={6}>6 people</option>
+            <option value={8}>8 people</option>
+          </select>
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={lightLabel}>Cook time (min)</label>
+          <input type="number" value={time} onChange={function(e) { setTime(e.target.value); }} placeholder="30" style={lightInput} />
+        </div>
+        <div style={{ marginBottom: 22 }}>
+          <label style={lightLabel}>Notes</label>
+          <input value={notes} onChange={function(e) { setNotes(e.target.value); }} placeholder="e.g. double batch, extra cheese" style={lightInput} />
+        </div>
+
+        <div style={{ display: "flex", gap: 10 }}>
+          <button onClick={onClose} style={{ flex: 1, padding: "12px", borderRadius: 12, border: "1.5px solid #E0E0E0", background: "transparent", color: "#888", fontSize: 13, cursor: "pointer" }}>Cancel</button>
+          <button onClick={handleSave} disabled={!valid} style={{ flex: 2, padding: "12px", borderRadius: 12, border: "none", background: valid ? "#111" : "#E0E0E0", color: valid ? "#fff" : "#aaa", fontSize: 13, fontWeight: "700", cursor: valid ? "pointer" : "not-allowed" }}>
+            {editing ? "Save changes" : "Add recipe"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Picky Eaters Screen ──
+function PickyScreen({ kids, onAdd, onEdit, onDelete }) {
+  var [showModal, setShowModal]   = useState(false);
+  var [editingKid, setEditingKid] = useState(null);
+  function handleSave(k) { editingKid ? onEdit(k) : onAdd(k); setShowModal(false); setEditingKid(null); }
+
+  return (
+    <div style={{ width: "100%", paddingBottom: 20 }}>
+      {(showModal || editingKid) && <KidModal editing={editingKid} onSave={handleSave} onClose={function() { setShowModal(false); setEditingKid(null); }} />}
+      <p style={{ color: "#888", fontSize: 13, margin: "0 0 20px", lineHeight: 1.6 }}>AI avoids dislikes and treats allergies as absolute hard stops.</p>
+
+      {kids.length === 0 ? (
+        <div style={{ borderRadius: 20, border: "1.5px dashed rgba(255,255,255,0.1)", padding: "40px 24px", textAlign: "center", marginBottom: 16 }}>
+          <div style={{ fontSize: 44, marginBottom: 12 }}>🙈</div>
+          <p style={{ color: "#aaa", fontSize: 14, margin: "0 0 4px", fontWeight: "600" }}>No picky eaters yet</p>
+          <p style={{ color: "#555", fontSize: 13, margin: 0, lineHeight: 1.6 }}>Add your kids — AI builds meals around what they'll actually eat.</p>
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 16 }}>
+          {kids.map(function(kid, i) {
+            var customItems = kid.custom ? kid.custom.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
+            var allDislikes = kid.dislikes.concat(customItems);
+            var hasAllergy  = kid.allergies && kid.allergies.trim();
+            return (
+              <div key={kid.id} style={{ borderRadius: 18, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", padding: 16 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: (allDislikes.length > 0 || hasAllergy) ? 10 : 0 }}>
+                  <div style={{ width: 46, height: 46, borderRadius: 14, background: KID_COLORS[i % KID_COLORS.length] + "22", border: "1.5px solid " + KID_COLORS[i % KID_COLORS.length] + "55", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 24, flexShrink: 0 }}>{kid.avatar}</div>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ color: "#fff", fontWeight: "700", fontSize: 16 }}>{kid.name}</div>
+                    <div style={{ color: "#888", fontSize: 12 }}>{allDislikes.length === 0 && !hasAllergy ? "No restrictions yet" : (allDislikes.length + (hasAllergy ? " dislikes · allergy on file" : " dislikes"))}</div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button onClick={function() { setEditingKid(kid); }} style={{ background: "rgba(255,255,255,0.08)", border: "none", borderRadius: 9, color: "#aaa", padding: "7px 10px", cursor: "pointer", fontSize: 13 }}>✏️</button>
+                    <button onClick={function() { onDelete(kid.id); }} style={{ background: "rgba(255,100,100,0.12)", border: "none", borderRadius: 9, color: "#FF6B6B", padding: "7px 10px", cursor: "pointer", fontSize: 13 }}>✕</button>
+                  </div>
+                </div>
+                {hasAllergy && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(255,50,50,0.12)", border: "1px solid rgba(255,100,100,0.3)", borderRadius: 10, padding: "6px 10px", marginBottom: allDislikes.length > 0 ? 8 : 0 }}>
+                    <span style={{ fontSize: 13 }}>⚠</span>
+                    <span style={{ color: "#FF6B6B", fontSize: 12, fontWeight: "700" }}>Allergic to: {kid.allergies}</span>
+                  </div>
+                )}
+                {allDislikes.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                    {allDislikes.map(function(d) {
+                      return <span key={d} style={{ background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.12)", color: "#aaa", borderRadius: 20, padding: "3px 9px", fontSize: 11 }}>✕ {d}</span>;
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <button onClick={function() { setShowModal(true); }} style={{ width: "100%", padding: "14px", borderRadius: 14, border: "1.5px dashed rgba(255,107,53,0.5)", background: "rgba(255,107,53,0.07)", color: "#FF6B35", fontSize: 14, fontWeight: "700", cursor: "pointer" }}>
+        + Add a kid
+      </button>
+    </div>
+  );
+}
+
+// ── Family Recipes Screen ──
+function RecipesScreen({ recipes, onAdd, onEdit, onDelete }) {
+  var [showModal, setShowModal]         = useState(false);
+  var [editingRecipe, setEditingRecipe] = useState(null);
+  function handleSave(r) { editingRecipe ? onEdit(r) : onAdd(r); setShowModal(false); setEditingRecipe(null); }
+
+  return (
+    <div style={{ width: "100%", paddingBottom: 20 }}>
+      {(showModal || editingRecipe) && <RecipeModal editing={editingRecipe} onSave={handleSave} onClose={function() { setShowModal(false); setEditingRecipe(null); }} />}
+      <p style={{ color: "#888", fontSize: 13, margin: "0 0 20px" }}>Your go-to meals always appear in the swipe deck.</p>
+
+      {recipes.length === 0 ? (
+        <div style={{ borderRadius: 20, border: "1.5px dashed rgba(255,255,255,0.1)", padding: "40px 24px", textAlign: "center", marginBottom: 16 }}>
+          <div style={{ fontSize: 44, marginBottom: 12 }}>📋</div>
+          <p style={{ color: "#aaa", fontSize: 14, margin: "0 0 4px", fontWeight: "600" }}>No recipes yet</p>
+          <p style={{ color: "#555", fontSize: 13, margin: 0 }}>Add your family's favourites and they'll always show up in the deck.</p>
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 16 }}>
+          {recipes.map(function(r, i) {
+            var c = CARD_COLORS[i % CARD_COLORS.length];
+            return (
+              <div key={r.id} style={{ borderRadius: 16, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)", padding: "14px 16px", display: "flex", alignItems: "center", gap: 12 }}>
+                <div style={{ width: 42, height: 42, borderRadius: 12, background: c + "22", border: "1.5px solid " + c + "55", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20, flexShrink: 0 }}>⭐</div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ color: "#fff", fontWeight: "700", fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.name}</div>
+                  <div style={{ color: "#888", fontSize: 12 }}>{r.protein}{r.servings ? " · serves " + r.servings : ""}{r.time ? " · ~" + r.time + " min" : ""}</div>
+                  {r.sides ? <div style={{ color: "#666", fontSize: 11, marginTop: 2 }}>Sides: {r.sides}</div> : null}
+                  {r.notes ? <div style={{ color: "#555", fontSize: 11, fontStyle: "italic", marginTop: 2 }}>{r.notes}</div> : null}
+                </div>
+                <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                  <button onClick={function() { setEditingRecipe(r); }} style={{ background: "rgba(255,255,255,0.08)", border: "none", borderRadius: 9, color: "#aaa", padding: "6px 9px", cursor: "pointer", fontSize: 12 }}>✏️</button>
+                  <button onClick={function() { onDelete(r.id); }} style={{ background: "rgba(255,100,100,0.12)", border: "none", borderRadius: 9, color: "#FF6B6B", padding: "6px 9px", cursor: "pointer", fontSize: 12 }}>✕</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <button onClick={function() { setShowModal(true); }} style={{ width: "100%", padding: "14px", borderRadius: 14, border: "1.5px dashed rgba(255,255,255,0.2)", background: "rgba(255,255,255,0.04)", color: "#aaa", fontSize: 14, fontWeight: "700", cursor: "pointer" }}>
+        + Add a recipe
+      </button>
+    </div>
+  );
+}
+
+// ── Recipe Detail Sheet ──
+function RecipeDetailModal({ meal, onClose }) {
+  var [detail, setDetail]   = useState(null);
+  var [loading, setLoading] = useState(true);
+  var [error, setError]     = useState(false);
+
+  useEffect(function() {
+    fetchRecipeDetail(meal).then(function(d) {
+      setDetail(d); setLoading(false);
+    }).catch(function() {
+      setError(true); setLoading(false);
+    });
+  }, []);
+
+  return (
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", zIndex: 300, display: "flex", alignItems: "flex-end", justifyContent: "center", backdropFilter: "blur(8px)" }}>
+      <div onClick={function(e) { e.stopPropagation(); }} style={{ background: "#18181B", borderRadius: "24px 24px 0 0", width: "100%", maxWidth: 480, maxHeight: "85vh", display: "flex", flexDirection: "column", boxShadow: "0 -20px 60px rgba(0,0,0,0.6)" }}>
+        <div style={{ padding: "12px 24px 0", flexShrink: 0 }}>
+          <div style={{ width: 36, height: 4, borderRadius: 2, background: "rgba(255,255,255,0.15)", margin: "0 auto 16px" }} />
+          <div style={{ height: 5, borderRadius: 3, background: "linear-gradient(90deg, " + meal.color + ", " + meal.color + "44)", marginBottom: 20 }} />
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 14, marginBottom: 20 }}>
+            <div style={{ fontSize: 44, lineHeight: 1 }}>{meal.emoji}</div>
+            <div style={{ flex: 1 }}>
+              <h2 style={{ color: "#fff", fontSize: 20, fontWeight: "800", margin: "0 0 4px", lineHeight: 1.2 }}>{meal.name}</h2>
+              <div style={{ color: "#666", fontSize: 13 }}>{meal.time} min · Serves {meal.servings} · {meal.difficulty}</div>
+            </div>
+            <button onClick={onClose} style={{ background: "rgba(255,255,255,0.08)", border: "none", borderRadius: 10, color: "#888", width: 36, height: 36, fontSize: 18, cursor: "pointer", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>✕</button>
+          </div>
+        </div>
+
+        <div style={{ overflowY: "auto", padding: "0 24px 32px", flex: 1 }}>
+          {loading && (
+            <div style={{ textAlign: "center", padding: "40px 0" }}>
+              <div style={{ fontSize: 36, display: "inline-block", animation: "spin 1.5s linear infinite", marginBottom: 12 }}>🍳</div>
+              <p style={{ color: "#666", fontSize: 14, margin: 0 }}>Fetching ingredients and steps…</p>
+            </div>
+          )}
+          {error && <p style={{ color: "#F87171", fontSize: 14, textAlign: "center", padding: "40px 0" }}>Couldn't load the recipe. Try again.</p>}
+          {detail && (
+            <div>
+              {detail.shopNote && (
+                <div style={{ borderRadius: 12, background: "rgba(255,107,53,0.08)", border: "1px solid rgba(255,107,53,0.2)", padding: "10px 14px", marginBottom: 22 }}>
+                  <div style={{ color: "#FF6B35", fontSize: 10, fontWeight: "700", letterSpacing: 2, textTransform: "uppercase", marginBottom: 4 }}>🛒 Shopping note</div>
+                  <div style={{ color: "#aaa", fontSize: 13, lineHeight: 1.6 }}>{detail.shopNote}</div>
+                </div>
+              )}
+              <div style={{ marginBottom: 24 }}>
+                <div style={{ color: "#fff", fontSize: 14, fontWeight: "700", marginBottom: 12, display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 16 }}>🧺</span> Ingredients
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {(detail.ingredients || []).map(function(ing, i) {
+                    return (
+                      <div key={i} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                        <div style={{ width: 6, height: 6, borderRadius: "50%", background: meal.color, flexShrink: 0 }} />
+                        <span style={{ color: "#ccc", fontSize: 14, lineHeight: 1.4 }}>{ing}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
+                <div style={{ color: "#fff", fontSize: 14, fontWeight: "700", marginBottom: 12, display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 16 }}>👨‍🍳</span> How to make it
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {(detail.steps || []).map(function(step, i) {
+                    return (
+                      <div key={i} style={{ display: "flex", gap: 12, padding: "12px 14px", borderRadius: 12, background: "rgba(255,255,255,0.04)" }}>
+                        <div style={{ width: 24, height: 24, borderRadius: "50%", background: meal.color + "22", border: "1.5px solid " + meal.color + "55", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: "800", color: meal.color, flexShrink: 0 }}>{i + 1}</div>
+                        <span style={{ color: "#ccc", fontSize: 14, lineHeight: 1.6, paddingTop: 2 }}>{step}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ──
+export default function App() {
+  var [phase, setPhase]               = useState("proteins");
+  var [tab, setTab]                   = useState("planner");
+  var [selectedProteins, setSelected] = useState([]);
+  var [savedRecipes, setSavedRecipes] = useState(function() { return lsGet("family-recipes") || []; });
+  var [kids, setKids]                 = useState(function() { return lsGet("picky-kids") || []; });
+  var [queue, setQueue]               = useState([]);
+  var [schedule, setSchedule]         = useState({ Monday: null, Tuesday: null, Wednesday: null, Thursday: null });
+  var [currentDay, setCurrentDay]     = useState("Monday");
+  var [swipeDir, setSwipeDir]         = useState(null);
+  var [dragX, setDragX]               = useState(0);
+  var [isDragging, setIsDragging]     = useState(false);
+  var [error, setError]               = useState(null);
+  var [detailMeal, setDetailMeal]     = useState(null);
+  var dragStart = useRef(null);
+
+  function addRecipe(r)    { var u = savedRecipes.concat(r);                                    setSavedRecipes(u); lsSet("family-recipes", u); }
+  function editRecipe(r)   { var u = savedRecipes.map(function(x) { return x.id===r.id?r:x; }); setSavedRecipes(u); lsSet("family-recipes", u); }
+  function deleteRecipe(id){ var u = savedRecipes.filter(function(x) { return x.id!==id; });    setSavedRecipes(u); lsSet("family-recipes", u); }
+  function addKid(k)       { var u = kids.concat(k);                                            setKids(u); lsSet("picky-kids", u); }
+  function editKid(k)      { var u = kids.map(function(x) { return x.id===k.id?k:x; });          setKids(u); lsSet("picky-kids", u); }
+  function deleteKid(id)   { var u = kids.filter(function(x) { return x.id!==id; });             setKids(u); lsSet("picky-kids", u); }
+
+  var current = queue[0];
+  var dayIndex = days.indexOf(currentDay);
+  var nextDay  = dayIndex < days.length - 1 ? days[dayIndex + 1] : null;
+
+  function toggleProtein(name) {
+    if (name === "Surprise me") { setSelected(["Surprise me"]); return; }
+    setSelected(function(prev) {
+      var w = prev.filter(function(p) { return p !== "Surprise me"; });
+      return w.includes(name) ? w.filter(function(p) { return p !== name; }) : w.concat(name);
+    });
+  }
+
+  async function startSwiping() {
+    if (!selectedProteins.length) return;
+    setPhase("loading"); setError(null);
+    try {
+      var meals = await fetchMeals(selectedProteins, savedRecipes, kids);
+      var faves = meals.filter(function(m) { return m.isFamilyFave; });
+      var rest  = meals.filter(function(m) { return !m.isFamilyFave; }).sort(function() { return Math.random() - 0.5; });
+      setQueue(faves.concat(rest));
+      setSchedule({ Monday: null, Tuesday: null, Wednesday: null, Thursday: null });
+      setCurrentDay("Monday");
+      setPhase("swiping");
+    } catch(e) {
+      setError("Couldn't generate ideas — check your connection and try again.");
+      setPhase("proteins");
+    }
+  }
+
+  function handleSwipe(dir) {
+    setSwipeDir(dir);
+    setTimeout(function() {
+      if (dir === "right") {
+        setSchedule(function(prev) { return Object.assign({}, prev, { [currentDay]: current }); });
+        if (nextDay) { setCurrentDay(nextDay); setQueue(function(q) { return q.slice(1); }); }
+        else setPhase("done");
+      } else {
+        setQueue(function(q) { return q.length > 1 ? q.slice(1).concat(q[0]) : q; });
+      }
+      setSwipeDir(null); setDragX(0);
+    }, 320);
+  }
+
+  function onMouseDown(e) { dragStart.current = e.clientX; setIsDragging(true); }
+  function onMouseMove(e) { if (!isDragging || dragStart.current === null) return; setDragX(e.clientX - dragStart.current); }
+  function onMouseUp()    { if (!isDragging) return; setIsDragging(false); if (dragX > 80) handleSwipe("right"); else if (dragX < -80) handleSwipe("left"); else setDragX(0); dragStart.current = null; }
+  function onTouchStart(e){ dragStart.current = e.touches[0].clientX; setIsDragging(true); }
+  function onTouchMove(e) { if (!isDragging) return; setDragX(e.touches[0].clientX - dragStart.current); }
+  function onTouchEnd()   { setIsDragging(false); if (dragX > 80) handleSwipe("right"); else if (dragX < -80) handleSwipe("left"); else setDragX(0); dragStart.current = null; }
+
+  function resetPlanner() {
+    setPhase("proteins"); setSelected([]); setQueue([]);
+    setSchedule({ Monday: null, Tuesday: null, Wednesday: null, Thursday: null });
+    setCurrentDay("Monday"); setSwipeDir(null); setDragX(0); setError(null);
+  }
+
+  var cardRotate  = swipeDir === "right" ? 15 : swipeDir === "left" ? -15 : dragX * 0.08;
+  var cardTX      = swipeDir === "right" ? 600 : swipeDir === "left" ? -600 : dragX;
+  var cardOpacity = swipeDir ? 0 : 1;
+  var showYep     = dragX > 50 || swipeDir === "right";
+  var showNope    = dragX < -50 || swipeDir === "left";
+  var diffColors  = { Easy: "#4ADE80", Medium: "#FBBF24", Hard: "#F87171" };
+
+  var recipeTabLabel = savedRecipes.length > 0 ? "Recipes · " + savedRecipes.length : "Recipes";
+  var pickyTabLabel  = kids.length > 0 ? "Picky · " + kids.length : "Picky";
+  var TABS = [{ id: "planner", label: "Planner" }, { id: "recipes", label: recipeTabLabel }, { id: "picky", label: pickyTabLabel }];
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0D0D0F", fontFamily: "system-ui, -apple-system, sans-serif", color: "#fff", display: "flex", flexDirection: "column", alignItems: "center", padding: "0 0 90px", userSelect: "none" }}>
+      <style>{`
+        @keyframes spin     { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        @keyframes fadeUp   { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
+        @keyframes pulse    { 0%,100% { opacity: 1; } 50% { opacity: 0.2; } }
+        @keyframes stampIn  { from { opacity: 0; transform: rotate(-15deg) scale(0.6); } to { opacity: 1; transform: rotate(-15deg) scale(1); } }
+        @keyframes stampInR { from { opacity: 0; transform: rotate(15deg) scale(0.6); }  to { opacity: 1; transform: rotate(15deg) scale(1); } }
+        * { box-sizing: border-box; }
+        input::placeholder { color: #bbb; }
+      `}</style>
+
+      {detailMeal && <RecipeDetailModal meal={detailMeal} onClose={function() { setDetailMeal(null); }} />}
+
+      <div style={{ width: "100%", padding: "28px 20px 0", maxWidth: 440 }}>
+        <div style={{ fontSize: 10, letterSpacing: 5, color: "#444", textTransform: "uppercase", marginBottom: 4 }}>Sunday Night</div>
+        <h1 style={{ fontSize: 28, fontWeight: "800", margin: "0 0 20px", letterSpacing: -0.5 }}>
+          What's for <span style={{ color: "#FF6B35" }}>Dinner?</span>
+        </h1>
+        <div style={{ display: "flex", borderBottom: "1px solid #222", gap: 0 }}>
+          {TABS.map(function(t) {
+            var active = tab === t.id;
+            return (
+              <button key={t.id} onClick={function() { setTab(t.id); }} style={{ padding: "10px 18px 12px", border: "none", background: "transparent", color: active ? "#fff" : "#555", fontSize: 13, fontWeight: active ? "700" : "400", cursor: "pointer", borderBottom: active ? "2px solid #FF6B35" : "2px solid transparent", marginBottom: -1, transition: "all 0.15s" }}>
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div style={{ width: "100%", maxWidth: 440, padding: "24px 20px", animation: "fadeUp 0.35s ease both" }}>
+        {tab === "picky"   && <PickyScreen   kids={kids}           onAdd={addKid}    onEdit={editKid}    onDelete={deleteKid}    />}
+        {tab === "recipes" && <RecipesScreen recipes={savedRecipes} onAdd={addRecipe} onEdit={editRecipe} onDelete={deleteRecipe} />}
+
+        {tab === "planner" && (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+
+            {phase === "proteins" && (
+              <div style={{ width: "100%" }}>
+                <p style={{ color: "#777", fontSize: 14, margin: "0 0 10px", lineHeight: 1.6 }}>
+                  Pick your proteins for the week.
+                  {savedRecipes.length > 0 && <span style={{ color: "#FF6B35" }}> {savedRecipes.length} saved recipe{savedRecipes.length > 1 ? "s" : ""} always included.</span>}
+                </p>
+                {kids.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 16 }}>
+                    {kids.map(function(k) {
+                      return <span key={k.id} style={{ background: "rgba(255,107,53,0.1)", border: "1px solid rgba(255,107,53,0.3)", borderRadius: 20, padding: "4px 10px", fontSize: 11, color: "#FF6B35" }}>{k.avatar} {k.name} restrictions active</span>;
+                    })}
+                  </div>
+                )}
+                {error && <div style={{ background: "rgba(255,100,100,0.12)", border: "1px solid rgba(255,100,100,0.3)", borderRadius: 12, padding: "10px 14px", color: "#FF6B6B", fontSize: 13, marginBottom: 16 }}>{error}</div>}
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 24 }}>
+                  {PROTEINS.map(function(p) {
+                    var active = selectedProteins.includes(p.name);
+                    return (
+                      <button key={p.name} onClick={function() { toggleProtein(p.name); }} style={{ borderRadius: 16, padding: "16px 8px", background: active ? "#FF6B35" : "rgba(255,255,255,0.05)", border: "1.5px solid " + (active ? "#FF6B35" : "rgba(255,255,255,0.1)"), cursor: "pointer", transition: "all 0.15s", display: "flex", flexDirection: "column", alignItems: "center", gap: 6, boxShadow: active ? "0 6px 20px rgba(255,107,53,0.35)" : "none", transform: active ? "scale(1.04)" : "scale(1)" }}>
+                        <span style={{ fontSize: 26 }}>{p.emoji}</span>
+                        <span style={{ color: active ? "#fff" : "#aaa", fontSize: 11, fontWeight: "600" }}>{p.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <button onClick={startSwiping} disabled={!selectedProteins.length} style={{ width: "100%", padding: "16px", borderRadius: 16, border: "none", background: selectedProteins.length ? "linear-gradient(135deg, #FF6B35, #FF3B00)" : "rgba(255,255,255,0.08)", color: selectedProteins.length ? "#fff" : "#444", fontSize: 16, fontWeight: "800", cursor: selectedProteins.length ? "pointer" : "not-allowed", boxShadow: selectedProteins.length ? "0 8px 28px rgba(255,107,53,0.4)" : "none", transition: "all 0.2s" }}>
+                  {selectedProteins.length === 0 ? "Select a protein to start" : "Build my week →"}
+                </button>
+              </div>
+            )}
+
+            {phase === "loading" && (
+              <div style={{ textAlign: "center", paddingTop: 60 }}>
+                <div style={{ fontSize: 56, marginBottom: 20, display: "inline-block", animation: "spin 1.8s linear infinite" }}>🍳</div>
+                <h2 style={{ fontSize: 20, fontWeight: "700", margin: "0 0 8px" }}>Building your menu…</h2>
+                <p style={{ color: "#777", fontSize: 14, margin: "0 0 4px" }}>{kids.length > 0 ? "Accounting for " + kids.map(function(k) { return k.name; }).join(" & ") + "'s restrictions" : "Generating personalised ideas"}</p>
+                <p style={{ color: "#444", fontSize: 12 }}>{selectedProteins.join(" · ")}</p>
+                <div style={{ display: "flex", justifyContent: "center", gap: 7, marginTop: 24 }}>
+                  {[0, 1, 2].map(function(i) { return <div key={i} style={{ width: 7, height: 7, borderRadius: "50%", background: "#FF6B35", animation: "pulse 1.2s ease-in-out " + (i * 0.2) + "s infinite" }} />; })}
+                </div>
+              </div>
+            )}
+
+            {phase === "swiping" && current && (
+              <div style={{ width: "100%", display: "flex", flexDirection: "column", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 8, width: "100%", marginBottom: 20 }}>
+                  {days.map(function(day) {
+                    var filled = schedule[day]; var active = day === currentDay;
+                    return (
+                      <div key={day} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 5 }}>
+                        <div style={{ height: 3, borderRadius: 2, width: "100%", background: filled ? "#FF6B35" : active ? "rgba(255,107,53,0.4)" : "rgba(255,255,255,0.1)", transition: "all 0.3s" }} />
+                        <span style={{ fontSize: 10, color: active ? "#FF6B35" : filled ? "#FF6B35" : "#444", letterSpacing: 1, textTransform: "uppercase", fontWeight: active ? "700" : "400" }}>{day.slice(0, 3)}</span>
+                        {filled ? <span style={{ fontSize: 16 }}>{filled.emoji}</span> : null}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ alignSelf: "flex-start", marginBottom: 16 }}>
+                  <span style={{ fontWeight: "800", fontSize: 18, color: "#FF6B35" }}>{currentDay}</span>
+                  <span style={{ color: "#555", fontSize: 14 }}> — what sounds good?</span>
+                </div>
+
+                <div style={{ position: "relative", width: "100%", maxWidth: 360, marginBottom: 28 }}>
+                  {queue[1] && <div style={{ position: "absolute", inset: 0, borderRadius: 28, transform: "scale(0.94) translateY(12px)", zIndex: 0, background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.07)" }} />}
+
+                  <div
+                    onMouseDown={onMouseDown} onMouseMove={onMouseMove} onMouseUp={onMouseUp} onMouseLeave={onMouseUp}
+                    onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd}
+                    style={{ position: "relative", zIndex: 1, borderRadius: 28, overflow: "hidden", cursor: isDragging ? "grabbing" : "grab", transform: "translateX(" + cardTX + "px) rotate(" + cardRotate + "deg)", opacity: cardOpacity, transition: isDragging ? "none" : "transform 0.32s cubic-bezier(0.175,0.885,0.32,1.275), opacity 0.32s ease", boxShadow: "0 30px 80px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.06)" }}
+                  >
+                    <div style={{ height: 8, background: "linear-gradient(90deg, " + current.color + ", " + current.color + "99)" }} />
+                    <div style={{ background: "#18181B", padding: "24px 24px 28px" }}>
+                      {showYep && <div style={{ position: "absolute", top: 30, left: 20, zIndex: 10, border: "3px solid #4ADE80", borderRadius: 8, padding: "4px 14px", color: "#4ADE80", fontWeight: "900", fontSize: 22, letterSpacing: 3, transform: "rotate(-15deg)", animation: "stampIn 0.15s ease both" }}>YEP!</div>}
+                      {showNope && <div style={{ position: "absolute", top: 30, right: 20, zIndex: 10, border: "3px solid #F87171", borderRadius: 8, padding: "4px 14px", color: "#F87171", fontWeight: "900", fontSize: 22, letterSpacing: 3, transform: "rotate(15deg)", animation: "stampInR 0.15s ease both" }}>NOPE</div>}
+                      {current.isFamilyFave && (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "rgba(251,191,36,0.12)", border: "1px solid rgba(251,191,36,0.35)", borderRadius: 20, padding: "3px 10px", marginBottom: 16, fontSize: 11, color: "#FBBF24", fontWeight: "700", letterSpacing: 1 }}>★ FAMILY FAVOURITE</div>
+                      )}
+                      <div style={{ fontSize: 60, marginBottom: 12, lineHeight: 1 }}>{current.emoji}</div>
+                      <h2 style={{ color: "#fff", margin: "0 0 8px", fontSize: 24, fontWeight: "800", lineHeight: 1.15, letterSpacing: -0.3 }}>{current.name}</h2>
+                      <p style={{ color: "#888", fontSize: 14, margin: "0 0 22px", lineHeight: 1.6 }}>{current.desc}</p>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, marginBottom: 18 }}>
+                        {[{ l: "Time", v: current.time + "m" }, { l: "Serves", v: current.servings }, { l: "Effort", v: current.difficulty }].map(function(s) {
+                          return (
+                            <div key={s.l} style={{ background: "rgba(255,255,255,0.05)", borderRadius: 12, padding: "12px 6px", textAlign: "center" }}>
+                              <div style={{ fontSize: 10, color: "#555", marginBottom: 4, letterSpacing: 1, textTransform: "uppercase" }}>{s.l}</div>
+                              <div style={{ fontSize: 15, fontWeight: "800", color: s.l === "Effort" ? (diffColors[current.difficulty] || "#fff") : "#fff" }}>{s.v}</div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 18 }}>
+                        {(current.tags || []).map(function(tag) {
+                          return <span key={tag} style={{ background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.1)", color: "#888", borderRadius: 20, padding: "4px 10px", fontSize: 11, fontWeight: "600" }}>{tag}</span>;
+                        })}
+                      </div>
+                      <button onClick={function(e) { e.stopPropagation(); setDetailMeal(current); }} style={{ width: "100%", padding: "12px", borderRadius: 14, border: "1px solid rgba(255,255,255,0.1)", background: "rgba(255,255,255,0.05)", color: "#aaa", fontSize: 13, fontWeight: "600", cursor: "pointer" }}>
+                        🧺 Ingredients &amp; Steps
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: 20, alignItems: "center" }}>
+                  <button onClick={function() { handleSwipe("left"); }} style={{ width: 64, height: 64, borderRadius: "50%", border: "2px solid rgba(248,113,113,0.4)", background: "rgba(248,113,113,0.08)", color: "#F87171", fontSize: 22, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>✕</button>
+                  <div style={{ color: "#333", fontSize: 10, textAlign: "center", lineHeight: 1.8, letterSpacing: 1, textTransform: "uppercase" }}>skip<br/>or<br/>add</div>
+                  <button onClick={function() { handleSwipe("right"); }} style={{ width: 64, height: 64, borderRadius: "50%", border: "2px solid rgba(74,222,128,0.4)", background: "rgba(74,222,128,0.08)", color: "#4ADE80", fontSize: 22, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>✓</button>
+                </div>
+                <p style={{ color: "#333", fontSize: 10, marginTop: 14, letterSpacing: 2, textTransform: "uppercase" }}>Drag or tap</p>
+              </div>
+            )}
+
+            {phase === "done" && (
+              <div style={{ width: "100%" }}>
+                <div style={{ marginBottom: 24 }}>
+                  <div style={{ fontSize: 10, letterSpacing: 4, color: "#444", textTransform: "uppercase", marginBottom: 4 }}>All locked in</div>
+                  <h2 style={{ fontSize: 24, fontWeight: "800", margin: "0 0 4px", letterSpacing: -0.3 }}>This week's menu</h2>
+                  <p style={{ color: "#666", fontSize: 14, margin: 0 }}>Screenshot and send for the ShopRite order.</p>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
+                  {days.map(function(day) {
+                    var meal = schedule[day];
+                    return (
+                      <div key={day} style={{ borderRadius: 16, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", padding: "14px 16px", display: "flex", alignItems: "center", gap: 14 }}>
+                        <div style={{ fontSize: 26 }}>{meal ? meal.emoji : "—"}</div>
+                        <div style={{ flex: 1 }}>
+                          <div style={{ color: "#444", fontSize: 9, letterSpacing: 2, textTransform: "uppercase", marginBottom: 2 }}>{day}</div>
+                          <div style={{ color: "#fff", fontWeight: "700", fontSize: 15 }}>
+                            {meal ? meal.name : "Not set"}{meal && meal.isFamilyFave ? <span style={{ color: "#FBBF24", fontSize: 11, marginLeft: 6 }}>★</span> : null}
+                          </div>
+                          {meal ? <div style={{ color: "#666", fontSize: 12, marginTop: 1 }}>{meal.time} min · {meal.difficulty} · {meal.protein}</div> : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {kids.length > 0 && (
+                  <div style={{ borderRadius: 14, background: "rgba(255,100,100,0.06)", border: "1px solid rgba(255,100,100,0.2)", padding: "12px 14px", marginBottom: 10 }}>
+                    <div style={{ color: "#F87171", fontSize: 10, fontWeight: "700", letterSpacing: 2, textTransform: "uppercase", marginBottom: 8 }}>Picky eater notes</div>
+                    {kids.map(function(k) {
+                      var customItems = k.custom ? k.custom.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
+                      var all = k.dislikes.concat(customItems);
+                      return (
+                        <div key={k.id} style={{ marginBottom: 6 }}>
+                          {k.allergies && k.allergies.trim() && <div style={{ color: "#F87171", fontSize: 12, fontWeight: "700", marginBottom: 2 }}>⚠ {k.avatar} {k.name}: allergic to {k.allergies}</div>}
+                          {all.length > 0 && <div style={{ color: "#666", fontSize: 12 }}>{k.avatar} {k.name}: avoids {all.join(", ")}</div>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                <div style={{ borderRadius: 14, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", padding: "12px 14px", marginBottom: 20 }}>
+                  <div style={{ color: "#444", fontSize: 10, fontWeight: "700", letterSpacing: 2, textTransform: "uppercase", marginBottom: 5 }}>Don't forget</div>
+                  <div style={{ color: "#888", fontSize: 13, lineHeight: 1.8 }}>
+                    {Array.from(new Set(days.map(function(d) { return schedule[d] ? schedule[d].protein : null; }).filter(Boolean))).join(", ")} · pasta · rice · fresh veg · pantry staples
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button onClick={resetPlanner} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "1px solid rgba(255,255,255,0.12)", background: "transparent", color: "#888", fontSize: 14, fontWeight: "600", cursor: "pointer" }}>← New week</button>
+                  <button onClick={startSwiping} style={{ flex: 1, padding: "14px", borderRadius: 14, border: "none", background: "linear-gradient(135deg, #FF6B35, #FF3B00)", color: "#fff", fontSize: 14, fontWeight: "700", cursor: "pointer", boxShadow: "0 6px 20px rgba(255,107,53,0.35)" }}>Regenerate →</button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "rgba(13,13,15,0.95)", backdropFilter: "blur(16px)", borderTop: "1px solid rgba(255,255,255,0.07)", display: "flex", padding: "10px 16px 20px", gap: 8 }}>
+        {TABS.map(function(t) {
+          var active = tab === t.id;
+          return (
+            <button key={t.id} onClick={function() { setTab(t.id); }} style={{ flex: 1, padding: "11px 8px", borderRadius: 12, border: "none", background: active ? "#FF6B35" : "rgba(255,255,255,0.06)", color: active ? "#fff" : "#555", fontSize: 12, fontWeight: active ? "700" : "400", cursor: "pointer", transition: "all 0.2s", boxShadow: active ? "0 4px 14px rgba(255,107,53,0.35)" : "none" }}>
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
